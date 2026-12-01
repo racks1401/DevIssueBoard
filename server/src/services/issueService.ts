@@ -1,0 +1,528 @@
+import type { DbClient } from '../db/connection.js';
+import { withTransaction } from '../db/connection.js';
+import { HttpError } from '../middleware/auth.js';
+
+export type IssueType = 'bug' | 'feature' | 'task';
+export type IssueStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done';
+export type IssuePriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export interface LabelRecord {
+  id: number;
+  projectId: number;
+  name: string;
+  color: string;
+}
+
+export interface IssueRecord {
+  id: number;
+  projectId: number;
+  issueKey: string;
+  title: string;
+  description: string;
+  issueType: IssueType;
+  status: IssueStatus;
+  priority: IssuePriority;
+  storyPoints: number | null;
+  sprintId: number | null;
+  sprintName: string | null;
+  assigneeId: number | null;
+  assigneeName: string | null;
+  reporterId: number;
+  reporterName: string;
+  positionOrder: number;
+  createdAt: string;
+  updatedAt: string;
+  labels: LabelRecord[];
+}
+
+export interface CommentRecord {
+  id: number;
+  issueId: number;
+  authorId: number;
+  authorName: string;
+  authorEmail: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface ActivityLogRecord {
+  id: number;
+  issueId: number;
+  actorId: number;
+  actorName: string;
+  fieldName: string;
+  oldValue: string | null;
+  newValue: string | null;
+  createdAt: string;
+}
+
+export interface CreateIssueInput {
+  title: string;
+  description?: string;
+  issueType?: IssueType;
+  status?: IssueStatus;
+  priority?: IssuePriority;
+  storyPoints?: number | null;
+  sprintId?: number | null;
+  assigneeId?: number | null;
+  labelIds?: number[];
+}
+
+export interface UpdateIssueInput {
+  title?: string;
+  description?: string;
+  issueType?: IssueType;
+  status?: IssueStatus;
+  priority?: IssuePriority;
+  storyPoints?: number | null;
+  sprintId?: number | null;
+  assigneeId?: number | null;
+  positionOrder?: number;
+  labelIds?: number[];
+}
+
+export interface IssueFilterParams {
+  sprintId?: number | 'backlog';
+  status?: IssueStatus;
+  priority?: IssuePriority;
+  issueType?: IssueType;
+  assigneeId?: number | 'unassigned';
+  labelId?: number;
+  q?: string;
+}
+
+interface RawIssueRow {
+  id: number;
+  project_id: number;
+  issue_key: string;
+  title: string;
+  description: string;
+  issue_type: IssueType;
+  status: IssueStatus;
+  priority: IssuePriority;
+  story_points: number | null;
+  sprint_id: number | null;
+  sprint_name: string | null;
+  assignee_id: number | null;
+  assignee_name: string | null;
+  reporter_id: number;
+  reporter_name: string;
+  position_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function assertProjectMember(db: DbClient, projectId: number, userId: number): void {
+  const row = db
+    .prepare('SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?')
+    .get(projectId, userId);
+  if (!row) {
+    throw new HttpError(400, 'Assignee must be a member of this project', { assigneeId: userId });
+  }
+}
+
+function assertProjectSprint(db: DbClient, projectId: number, sprintId: number): void {
+  const row = db
+    .prepare('SELECT 1 FROM sprints WHERE id = ? AND project_id = ?')
+    .get(sprintId, projectId);
+  if (!row) {
+    throw new HttpError(400, 'Sprint does not belong to this project', { sprintId });
+  }
+}
+
+function assertProjectLabels(db: DbClient, projectId: number, labelIds: number[]): void {
+  if (labelIds.length === 0) return;
+  const uniqueIds = [...new Set(labelIds)];
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT id FROM labels WHERE project_id = ? AND id IN (${placeholders})`)
+    .all(projectId, ...uniqueIds) as { id: number }[];
+  if (rows.length !== uniqueIds.length) {
+    throw new HttpError(400, 'One or more labels do not belong to this project', { labelIds });
+  }
+}
+
+function fetchLabelsForIssues(db: DbClient, issueIds: number[]): Map<number, LabelRecord[]> {
+  const map = new Map<number, LabelRecord[]>();
+  if (issueIds.length === 0) return map;
+
+  const placeholders = issueIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT il.issue_id AS issueId, l.id, l.project_id AS projectId, l.name, l.color
+       FROM issue_labels il
+       JOIN labels l ON l.id = il.label_id
+       WHERE il.issue_id IN (${placeholders})
+       ORDER BY l.name ASC`
+    )
+    .all(...issueIds) as unknown as Array<LabelRecord & { issueId: number }>;
+
+  for (const row of rows) {
+    const existing = map.get(row.issueId) ?? [];
+    existing.push({
+      id: row.id,
+      projectId: row.projectId,
+      name: row.name,
+      color: row.color
+    });
+    map.set(row.issueId, existing);
+  }
+  return map;
+}
+
+function mapRawIssue(row: RawIssueRow, labels: LabelRecord[]): IssueRecord {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    issueKey: row.issue_key,
+    title: row.title,
+    description: row.description,
+    issueType: row.issue_type,
+    status: row.status,
+    priority: row.priority,
+    storyPoints: row.story_points,
+    sprintId: row.sprint_id,
+    sprintName: row.sprint_name,
+    assigneeId: row.assignee_id,
+    assigneeName: row.assignee_name,
+    reporterId: row.reporter_id,
+    reporterName: row.reporter_name,
+    positionOrder: row.position_order,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    labels
+  };
+}
+
+export function getHydratedIssueById(db: DbClient, issueId: number): IssueRecord {
+  const row = db
+    .prepare(
+      `SELECT i.*, s.name AS sprint_name, a.name AS assignee_name, r.name AS reporter_name
+       FROM issues i
+       LEFT JOIN sprints s ON s.id = i.sprint_id
+       LEFT JOIN users a ON a.id = i.assignee_id
+       JOIN users r ON r.id = i.reporter_id
+       WHERE i.id = ?`
+    )
+    .get(issueId) as RawIssueRow | undefined;
+
+  if (!row) {
+    throw new HttpError(404, 'Issue not found');
+  }
+  const labelsMap = fetchLabelsForIssues(db, [row.id]);
+  return mapRawIssue(row, labelsMap.get(row.id) ?? []);
+}
+
+export function createIssue(
+  db: DbClient,
+  projectId: number,
+  reporterId: number,
+  input: CreateIssueInput
+): IssueRecord {
+  return withTransaction(db, () => {
+    if (input.assigneeId !== undefined && input.assigneeId !== null) {
+      assertProjectMember(db, projectId, input.assigneeId);
+    }
+    if (input.sprintId !== undefined && input.sprintId !== null) {
+      assertProjectSprint(db, projectId, input.sprintId);
+    }
+    const labelIds = input.labelIds ? [...new Set(input.labelIds)] : [];
+    assertProjectLabels(db, projectId, labelIds);
+
+    const project = db
+      .prepare('SELECT id, project_key, next_issue_seq FROM projects WHERE id = ?')
+      .get(projectId) as { id: number; project_key: string; next_issue_seq: number } | undefined;
+
+    if (!project) {
+      throw new HttpError(404, 'Project not found');
+    }
+
+    const seq = project.next_issue_seq;
+    const issueKey = `${project.project_key}-${seq}`;
+    db.prepare('UPDATE projects SET next_issue_seq = next_issue_seq + 1 WHERE id = ?').run(projectId);
+
+    const targetStatus: IssueStatus = input.status ?? 'backlog';
+    const maxOrderRow = db
+      .prepare('SELECT COALESCE(MAX(position_order), -1) AS maxOrder FROM issues WHERE project_id = ? AND status = ?')
+      .get(projectId, targetStatus) as { maxOrder: number };
+
+    const result = db
+      .prepare(
+        `INSERT INTO issues (
+          project_id, issue_key, title, description, issue_type, status, priority,
+          story_points, sprint_id, assignee_id, reporter_id, position_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        projectId,
+        issueKey,
+        input.title.trim(),
+        input.description ?? '',
+        input.issueType ?? 'task',
+        targetStatus,
+        input.priority ?? 'medium',
+        input.storyPoints ?? null,
+        input.sprintId ?? null,
+        input.assigneeId ?? null,
+        reporterId,
+        maxOrderRow.maxOrder + 1
+      );
+
+    const issueId = Number(result.lastInsertRowid);
+
+    const insertLabelStmt = db.prepare('INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)');
+    for (const labelId of labelIds) {
+      insertLabelStmt.run(issueId, labelId);
+    }
+
+    db.prepare(
+      'INSERT INTO activity_logs (issue_id, actor_id, field_name, old_value, new_value) VALUES (?, ?, ?, ?, ?)'
+    ).run(issueId, reporterId, 'created', null, issueKey);
+
+    return getHydratedIssueById(db, issueId);
+  });
+}
+
+export function listIssues(db: DbClient, projectId: number, filters: IssueFilterParams = {}): IssueRecord[] {
+  const conditions: string[] = ['i.project_id = ?'];
+  const params: Array<string | number> = [projectId];
+
+  if (filters.sprintId === 'backlog') {
+    conditions.push('i.sprint_id IS NULL');
+  } else if (typeof filters.sprintId === 'number') {
+    conditions.push('i.sprint_id = ?');
+    params.push(filters.sprintId);
+  }
+
+  if (filters.status) {
+    conditions.push('i.status = ?');
+    params.push(filters.status);
+  }
+
+  if (filters.priority) {
+    conditions.push('i.priority = ?');
+    params.push(filters.priority);
+  }
+
+  if (filters.issueType) {
+    conditions.push('i.issue_type = ?');
+    params.push(filters.issueType);
+  }
+
+  if (filters.assigneeId === 'unassigned') {
+    conditions.push('i.assignee_id IS NULL');
+  } else if (typeof filters.assigneeId === 'number') {
+    conditions.push('i.assignee_id = ?');
+    params.push(filters.assigneeId);
+  }
+
+  if (typeof filters.labelId === 'number') {
+    conditions.push(
+      'EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label_id = ?)'
+    );
+    params.push(filters.labelId);
+  }
+
+  if (filters.q && filters.q.trim()) {
+    const like = `%${filters.q.trim()}%`;
+    conditions.push('(i.issue_key LIKE ? OR i.title LIKE ? OR i.description LIKE ?)');
+    params.push(like, like, like);
+  }
+
+  const sql = `
+    SELECT i.*, s.name AS sprint_name, a.name AS assignee_name, r.name AS reporter_name
+    FROM issues i
+    LEFT JOIN sprints s ON s.id = i.sprint_id
+    LEFT JOIN users a ON a.id = i.assignee_id
+    JOIN users r ON r.id = i.reporter_id
+    WHERE ${conditions.join(' AND ')}
+    ORDER BY i.position_order ASC, i.id ASC
+  `;
+
+  const rows = db.prepare(sql).all(...params) as unknown as RawIssueRow[];
+  const labelsMap = fetchLabelsForIssues(
+    db,
+    rows.map((r) => r.id)
+  );
+  return rows.map((row) => mapRawIssue(row, labelsMap.get(row.id) ?? []));
+}
+
+export function getIssueDetailByKey(
+  db: DbClient,
+  projectId: number,
+  issueKey: string
+): {
+  issue: IssueRecord;
+  comments: CommentRecord[];
+  activity: ActivityLogRecord[];
+} {
+  const row = db
+    .prepare('SELECT id FROM issues WHERE project_id = ? AND issue_key = ?')
+    .get(projectId, issueKey.toUpperCase()) as { id: number } | undefined;
+
+  if (!row) {
+    throw new HttpError(404, `Issue ${issueKey} not found`);
+  }
+
+  const issue = getHydratedIssueById(db, row.id);
+  const comments = db
+    .prepare(
+      `SELECT c.id, c.issue_id AS issueId, c.author_id AS authorId,
+              u.name AS authorName, u.email AS authorEmail, c.body, c.created_at AS createdAt
+       FROM comments c
+       JOIN users u ON u.id = c.author_id
+       WHERE c.issue_id = ?
+       ORDER BY c.created_at ASC, c.id ASC`
+    )
+    .all(row.id) as unknown as CommentRecord[];
+
+  const activity = db
+    .prepare(
+      `SELECT al.id, al.issue_id AS issueId, al.actor_id AS actorId,
+              u.name AS actorName, al.field_name AS fieldName,
+              al.old_value AS oldValue, al.new_value AS newValue, al.created_at AS createdAt
+       FROM activity_logs al
+       JOIN users u ON u.id = al.actor_id
+       WHERE al.issue_id = ?
+       ORDER BY al.created_at ASC, al.id ASC`
+    )
+    .all(row.id) as unknown as ActivityLogRecord[];
+
+  return { issue, comments, activity };
+}
+
+function toAuditValue(val: string | number | null | undefined): string | null {
+  if (val === null || val === undefined) return null;
+  return String(val);
+}
+
+export function updateIssueByKey(
+  db: DbClient,
+  projectId: number,
+  issueKey: string,
+  actorId: number,
+  patch: UpdateIssueInput
+): IssueRecord {
+  return withTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT * FROM issues WHERE project_id = ? AND issue_key = ?')
+      .get(projectId, issueKey.toUpperCase()) as RawIssueRow | undefined;
+
+    if (!existing) {
+      throw new HttpError(404, `Issue ${issueKey} not found`);
+    }
+
+    if (patch.assigneeId !== undefined && patch.assigneeId !== null) {
+      assertProjectMember(db, projectId, patch.assigneeId);
+    }
+    if (patch.sprintId !== undefined && patch.sprintId !== null) {
+      assertProjectSprint(db, projectId, patch.sprintId);
+    }
+    if (patch.labelIds !== undefined) {
+      assertProjectLabels(db, projectId, patch.labelIds);
+    }
+
+    const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title;
+    const nextDescription = patch.description !== undefined ? patch.description : existing.description;
+    const nextIssueType = patch.issueType !== undefined ? patch.issueType : existing.issue_type;
+    const nextStatus = patch.status !== undefined ? patch.status : existing.status;
+    const nextPriority = patch.priority !== undefined ? patch.priority : existing.priority;
+    const nextStoryPoints = patch.storyPoints !== undefined ? patch.storyPoints : existing.story_points;
+    const nextSprintId = patch.sprintId !== undefined ? patch.sprintId : existing.sprint_id;
+    const nextAssigneeId = patch.assigneeId !== undefined ? patch.assigneeId : existing.assignee_id;
+    const nextPositionOrder =
+      patch.positionOrder !== undefined ? patch.positionOrder : existing.position_order;
+
+    db.prepare(
+      `UPDATE issues
+       SET title = ?, description = ?, issue_type = ?, status = ?, priority = ?,
+           story_points = ?, sprint_id = ?, assignee_id = ?, position_order = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      nextTitle,
+      nextDescription,
+      nextIssueType,
+      nextStatus,
+      nextPriority,
+      nextStoryPoints,
+      nextSprintId,
+      nextAssigneeId,
+      nextPositionOrder,
+      existing.id
+    );
+
+    const logStmt = db.prepare(
+      'INSERT INTO activity_logs (issue_id, actor_id, field_name, old_value, new_value) VALUES (?, ?, ?, ?, ?)'
+    );
+
+    const trackedChanges: Array<[string, string | number | null, string | number | null]> = [
+      ['status', existing.status, nextStatus],
+      ['priority', existing.priority, nextPriority],
+      ['assignee_id', existing.assignee_id, nextAssigneeId],
+      ['sprint_id', existing.sprint_id, nextSprintId],
+      ['story_points', existing.story_points, nextStoryPoints],
+      ['issue_type', existing.issue_type, nextIssueType],
+      ['title', existing.title, nextTitle]
+    ];
+
+    for (const [field, oldVal, newVal] of trackedChanges) {
+      const oldStr = toAuditValue(oldVal);
+      const newStr = toAuditValue(newVal);
+      if (oldStr !== newStr) {
+        logStmt.run(existing.id, actorId, field, oldStr, newStr);
+      }
+    }
+
+    if (patch.labelIds !== undefined) {
+      const uniqueLabelIds = [...new Set(patch.labelIds)];
+      db.prepare('DELETE FROM issue_labels WHERE issue_id = ?').run(existing.id);
+      const insertLabelStmt = db.prepare('INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)');
+      for (const labelId of uniqueLabelIds) {
+        insertLabelStmt.run(existing.id, labelId);
+      }
+    }
+
+    return getHydratedIssueById(db, existing.id);
+  });
+}
+
+export function deleteIssueByKey(db: DbClient, projectId: number, issueKey: string): void {
+  const result = db
+    .prepare('DELETE FROM issues WHERE project_id = ? AND issue_key = ?')
+    .run(projectId, issueKey.toUpperCase());
+
+  if (result.changes === 0) {
+    throw new HttpError(404, `Issue ${issueKey} not found`);
+  }
+}
+
+export function addIssueComment(
+  db: DbClient,
+  projectId: number,
+  issueKey: string,
+  authorId: number,
+  body: string
+): CommentRecord {
+  const issue = db
+    .prepare('SELECT id FROM issues WHERE project_id = ? AND issue_key = ?')
+    .get(projectId, issueKey.toUpperCase()) as { id: number } | undefined;
+
+  if (!issue) {
+    throw new HttpError(404, `Issue ${issueKey} not found`);
+  }
+
+  const result = db
+    .prepare('INSERT INTO comments (issue_id, author_id, body) VALUES (?, ?, ?)')
+    .run(issue.id, authorId, body.trim());
+
+  return db
+    .prepare(
+      `SELECT c.id, c.issue_id AS issueId, c.author_id AS authorId,
+              u.name AS authorName, u.email AS authorEmail, c.body, c.created_at AS createdAt
+       FROM comments c
+       JOIN users u ON u.id = c.author_id
+       WHERE c.id = ?`
+    )
+    .get(Number(result.lastInsertRowid)) as unknown as CommentRecord;
+}
