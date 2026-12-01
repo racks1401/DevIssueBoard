@@ -1,0 +1,11 @@
+node_modules/
+dist/
+client/dist/
+*.db
+*.db-wal
+*.db-shm
+.env
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
