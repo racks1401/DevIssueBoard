@@ -1,4 +1,5 @@
 import type {
+  ImportReport,
   Issue,
   IssueComment,
   IssueDetail,
@@ -6,12 +7,18 @@ import type {
   IssueStatus,
   IssueType,
   Label,
+  ProjectAnalyticsReport,
   ProjectMember,
   ProjectRole,
   ProjectSummary,
+  ProjectWorkflowConfig,
+  SavedView,
   Sprint,
+  SprintBurndownReport,
   SprintStatus,
-  User
+  User,
+  WipLimit,
+  WorkflowRule
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'devissueboard_token';
@@ -52,12 +59,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const res = await fetch(path, { ...options, headers });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  const contentType = res.headers.get('content-type') ?? '';
+  const data = text && contentType.includes('application/json') ? JSON.parse(text) : text;
 
   if (!res.ok) {
-    throw new ApiError(res.status, data.error ?? 'Request failed', data.details);
+    const errObj = typeof data === 'object' && data !== null ? data : {};
+    throw new ApiError(res.status, errObj.error ?? 'Request failed', errObj.details);
   }
-  return data as T;
+  return (text ? data : {}) as T;
 }
 
 export const api = {
@@ -102,6 +111,18 @@ export const api = {
       body: JSON.stringify(payload)
     });
   },
+  getWorkflowConfig(projectId: number) {
+    return request<ProjectWorkflowConfig>(`/api/projects/${projectId}/workflow`);
+  },
+  updateWorkflowConfig(
+    projectId: number,
+    payload: { transitions?: WorkflowRule[]; wipLimits?: WipLimit[] }
+  ) {
+    return request<ProjectWorkflowConfig>(`/api/projects/${projectId}/workflow`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+  },
   listSprints(projectId: number) {
     return request<{ sprints: Sprint[] }>(`/api/projects/${projectId}/sprints`);
   },
@@ -136,6 +157,27 @@ export const api = {
       body: JSON.stringify(payload)
     });
   },
+  completeSprint(
+    projectId: number,
+    sprintId: number,
+    payload: { rolloverTarget: 'backlog' | 'sprint'; targetSprintId?: number | null }
+  ) {
+    return request<{ sprint: Sprint; rolledOverIssueKeys: string[] }>(
+      `/api/projects/${projectId}/sprints/${sprintId}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }
+    );
+  },
+  getSprintAnalytics(projectId: number, sprintId: number) {
+    return request<SprintBurndownReport>(
+      `/api/projects/${projectId}/sprints/${sprintId}/analytics`
+    );
+  },
+  getProjectAnalytics(projectId: number) {
+    return request<ProjectAnalyticsReport>(`/api/projects/${projectId}/analytics`);
+  },
   assignIssueToSprint(projectId: number, sprintId: number | 'backlog', issueKey: string) {
     return request<{ issue: Issue }>(`/api/projects/${projectId}/sprints/${sprintId}/issues`, {
       method: 'POST',
@@ -152,6 +194,7 @@ export const api = {
       assigneeId?: number | 'unassigned';
       labelId?: number;
       q?: string;
+      query?: string;
     } = {}
   ) {
     const params = new URLSearchParams();
@@ -162,6 +205,7 @@ export const api = {
     if (filters.assigneeId !== undefined) params.set('assigneeId', String(filters.assigneeId));
     if (filters.labelId !== undefined) params.set('labelId', String(filters.labelId));
     if (filters.q) params.set('q', filters.q);
+    if (filters.query) params.set('query', filters.query);
     const qs = params.toString();
     return request<{ issues: Issue[] }>(
       `/api/projects/${projectId}/issues${qs ? `?${qs}` : ''}`
@@ -178,6 +222,7 @@ export const api = {
       storyPoints?: number | null;
       sprintId?: number | null;
       assigneeId?: number | null;
+      parentIssueId?: number | null;
       labelIds?: number[];
     }
   ) {
@@ -201,11 +246,29 @@ export const api = {
       storyPoints: number | null;
       sprintId: number | null;
       assigneeId: number | null;
+      parentIssueId: number | null;
       labelIds: number[];
     }>
   ) {
     return request<{ issue: Issue }>(`/api/projects/${projectId}/issues/${issueKey}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload)
+    });
+  },
+  bulkUpdateIssues(
+    projectId: number,
+    payload: {
+      issueKeys: string[];
+      updates: {
+        status?: IssueStatus;
+        priority?: IssuePriority;
+        sprintId?: number | null;
+        assigneeId?: number | null;
+      };
+    }
+  ) {
+    return request<{ issues: Issue[] }>(`/api/projects/${projectId}/issues/bulk`, {
+      method: 'POST',
       body: JSON.stringify(payload)
     });
   },
@@ -222,5 +285,61 @@ export const api = {
         body: JSON.stringify({ body })
       }
     );
+  },
+  addDependency(
+    projectId: number,
+    issueKey: string,
+    targetIssueKey: string,
+    relation: 'blocks' | 'blocked_by' = 'blocks'
+  ) {
+    return request<{ dependency: { blockerKey: string; blockedKey: string } }>(
+      `/api/projects/${projectId}/issues/${issueKey}/dependencies`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetIssueKey, relation })
+      }
+    );
+  },
+  removeDependency(
+    projectId: number,
+    issueKey: string,
+    targetIssueKey: string,
+    relation: 'blocks' | 'blocked_by' = 'blocks'
+  ) {
+    return request<{ deleted: boolean }>(
+      `/api/projects/${projectId}/issues/${issueKey}/dependencies/${targetIssueKey}?relation=${relation}`,
+      {
+        method: 'DELETE'
+      }
+    );
+  },
+  exportProject(projectId: number, format: 'json' | 'csv') {
+    return request<unknown>(`/api/projects/${projectId}/export?format=${format}`);
+  },
+  importProject(
+    projectId: number,
+    payload: { format: 'json' | 'csv'; payload: string; dryRun?: boolean }
+  ) {
+    return request<ImportReport>(`/api/projects/${projectId}/import`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+  listSavedViews(projectId: number) {
+    return request<{ views: SavedView[] }>(`/api/projects/${projectId}/views`);
+  },
+  createSavedView(
+    projectId: number,
+    payload: { name: string; queryString?: string; filters?: Record<string, unknown> }
+  ) {
+    return request<{ view: SavedView }>(`/api/projects/${projectId}/views`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+  deleteSavedView(projectId: number, viewId: number) {
+    return request<{ deleted: boolean }>(`/api/projects/${projectId}/views/${viewId}`, {
+      method: 'DELETE'
+    });
   }
 };

@@ -1,5 +1,5 @@
 export type ProjectRole = 'admin' | 'member' | 'viewer';
-export type IssueType = 'bug' | 'feature' | 'task';
+export type IssueType = 'bug' | 'feature' | 'task' | 'epic';
 export type IssueStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done';
 export type IssuePriority = 'low' | 'medium' | 'high' | 'urgent';
 export type SprintStatus = 'planned' | 'active' | 'completed';
@@ -53,6 +53,20 @@ export interface Sprint {
   completedPoints: number;
 }
 
+export interface DependencyRef {
+  id: number;
+  issueKey: string;
+  title: string;
+  status: IssueStatus;
+}
+
+export interface EpicRollup {
+  subtaskCount: number;
+  completedSubtaskCount: number;
+  completionPercent: number;
+  rolledUpPoints: number;
+}
+
 export interface Issue {
   id: number;
   projectId: number;
@@ -69,10 +83,15 @@ export interface Issue {
   assigneeName: string | null;
   reporterId: number;
   reporterName: string;
+  parentIssueId: number | null;
+  parentIssueKey: string | null;
   positionOrder: number;
   createdAt: string;
   updatedAt: string;
   labels: Label[];
+  blocks: DependencyRef[];
+  blockedBy: DependencyRef[];
+  rollup: EpicRollup;
 }
 
 export interface IssueComment {
@@ -100,6 +119,78 @@ export interface IssueDetail {
   issue: Issue;
   comments: IssueComment[];
   activity: ActivityLog[];
+  subtasks: Issue[];
+}
+
+export interface WorkflowRule {
+  fromStatus: IssueStatus;
+  toStatus: IssueStatus;
+}
+
+export interface WipLimit {
+  status: IssueStatus;
+  maxItems: number;
+}
+
+export interface ProjectWorkflowConfig {
+  hasCustomTransitions: boolean;
+  transitions: WorkflowRule[];
+  wipLimits: WipLimit[];
+}
+
+export interface DailyBurndownPoint {
+  date: string;
+  totalScopePoints: number;
+  completedPoints: number;
+  remainingPoints: number;
+  idealRemainingPoints: number;
+}
+
+export interface SprintBurndownReport {
+  sprint: {
+    id: number;
+    name: string;
+    startDate: string;
+    endDate: string;
+    status: SprintStatus;
+  };
+  days: DailyBurndownPoint[];
+}
+
+export interface VelocitySprintEntry {
+  sprintId: number;
+  sprintName: string;
+  startDate: string;
+  endDate: string;
+  completedIssues: number;
+  incompleteIssues: number;
+  completedPoints: number;
+  incompletePoints: number;
+  rolloverTarget: string;
+  completedAt: string;
+}
+
+export interface ProjectAnalyticsReport {
+  rollingVelocity3: number;
+  completedSprintCount: number;
+  sprints: VelocitySprintEntry[];
+}
+
+export interface SavedView {
+  id: number;
+  name: string;
+  queryString: string;
+  filters: Record<string, unknown>;
+}
+
+export interface ImportReport {
+  dryRun: boolean;
+  valid: boolean;
+  issuesToCreate: number;
+  labelsToCreate: string[];
+  dependenciesToCreate: number;
+  errors: string[];
+  createdKeys: string[];
 }
 
 export const ISSUE_STATUSES: Array<{ key: IssueStatus; label: string }> = [

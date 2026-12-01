@@ -16,6 +16,7 @@ import {
 interface IssueModalProps {
   projectId: number;
   issueKey: string | null;
+  allIssues: Issue[];
   members: ProjectMember[];
   labels: Label[];
   sprints: Sprint[];
@@ -28,6 +29,7 @@ interface IssueModalProps {
 export function IssueModal({
   projectId,
   issueKey,
+  allIssues,
   members,
   labels,
   sprints,
@@ -50,12 +52,17 @@ export function IssueModal({
   const [storyPoints, setStoryPoints] = useState<string>('');
   const [sprintId, setSprintId] = useState<string>(defaultSprintId ? String(defaultSprintId) : '');
   const [assigneeId, setAssigneeId] = useState<string>('');
+  const [parentIssueId, setParentIssueId] = useState<string>('');
   const [selectedLabelIds, setSelectedLabelIds] = useState<number[]>([]);
 
   const [issue, setIssue] = useState<Issue | null>(null);
+  const [subtasks, setSubtasks] = useState<Issue[]>([]);
   const [comments, setComments] = useState<IssueComment[]>([]);
   const [activity, setActivity] = useState<ActivityLog[]>([]);
   const [commentBody, setCommentBody] = useState('');
+
+  const [depRelation, setDepRelation] = useState<'blocks' | 'blocked_by'>('blocks');
+  const [depTargetKey, setDepTargetKey] = useState('');
 
   async function loadIssueDetail(key: string) {
     setLoading(true);
@@ -63,6 +70,7 @@ export function IssueModal({
     try {
       const data = await api.getIssue(projectId, key);
       setIssue(data.issue);
+      setSubtasks(data.subtasks);
       setTitle(data.issue.title);
       setDescription(data.issue.description);
       setIssueType(data.issue.issueType);
@@ -71,6 +79,9 @@ export function IssueModal({
       setStoryPoints(data.issue.storyPoints !== null ? String(data.issue.storyPoints) : '');
       setSprintId(data.issue.sprintId !== null ? String(data.issue.sprintId) : '');
       setAssigneeId(data.issue.assigneeId !== null ? String(data.issue.assigneeId) : '');
+      setParentIssueId(
+        data.issue.parentIssueId !== null ? String(data.issue.parentIssueId) : ''
+      );
       setSelectedLabelIds(data.issue.labels.map((l) => l.id));
       setComments(data.comments);
       setActivity(data.activity);
@@ -109,6 +120,7 @@ export function IssueModal({
         storyPoints: parsedPoints,
         sprintId: sprintId ? Number(sprintId) : null,
         assigneeId: assigneeId ? Number(assigneeId) : null,
+        parentIssueId: parentIssueId ? Number(parentIssueId) : null,
         labelIds: selectedLabelIds
       };
       if (isCreate) {
@@ -152,6 +164,33 @@ export function IssueModal({
     }
   }
 
+  async function handleAddDependency() {
+    if (!issueKey || !depTargetKey.trim()) return;
+    setError(null);
+    try {
+      await api.addDependency(projectId, issueKey, depTargetKey.trim().toUpperCase(), depRelation);
+      setDepTargetKey('');
+      await loadIssueDetail(issueKey);
+      onSaved();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to add dependency');
+    }
+  }
+
+  async function handleRemoveDependency(targetKey: string, relation: 'blocks' | 'blocked_by') {
+    if (!issueKey) return;
+    setError(null);
+    try {
+      await api.removeDependency(projectId, issueKey, targetKey, relation);
+      await loadIssueDetail(issueKey);
+      onSaved();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to remove dependency');
+    }
+  }
+
+  const candidateParents = allIssues.filter((i) => i.issueKey !== issueKey);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
@@ -193,7 +232,7 @@ export function IssueModal({
                   <label className="form-label">Description</label>
                   <textarea
                     className="textarea"
-                    rows={5}
+                    rows={4}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     disabled={!canEdit}
@@ -201,17 +240,107 @@ export function IssueModal({
                   />
                 </div>
 
-                {!isCreate && (
+                {!isCreate && issue && (
                   <>
-                    <div style={{ marginTop: 18 }}>
+                    <div style={{ marginTop: 14 }}>
+                      <strong style={{ fontSize: 13 }}>Dependencies</strong>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                        {issue.blockedBy.map((b) => (
+                          <span key={`by-${b.id}`} className="blocker-badge">
+                            Blocked by {b.issueKey} ({b.status})
+                            {canEdit && (
+                              <button
+                                type="button"
+                                className="chip-remove"
+                                onClick={() => void handleRemoveDependency(b.issueKey, 'blocked_by')}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </span>
+                        ))}
+                        {issue.blocks.map((b) => (
+                          <span key={`bl-${b.id}`} className="label-chip">
+                            Blocks {b.issueKey} ({b.status})
+                            {canEdit && (
+                              <button
+                                type="button"
+                                className="chip-remove"
+                                onClick={() => void handleRemoveDependency(b.issueKey, 'blocks')}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </span>
+                        ))}
+                        {issue.blockedBy.length === 0 && issue.blocks.length === 0 && (
+                          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            No dependencies linked.
+                          </span>
+                        )}
+                      </div>
+
+                      {canEdit && (
+                        <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                          <select
+                            className="select"
+                            style={{ width: 130 }}
+                            value={depRelation}
+                            onChange={(e) =>
+                              setDepRelation(e.target.value as 'blocks' | 'blocked_by')
+                            }
+                          >
+                            <option value="blocks">Blocks</option>
+                            <option value="blocked_by">Blocked by</option>
+                          </select>
+                          <input
+                            className="input"
+                            placeholder="Target key (e.g. ENG-2)"
+                            value={depTargetKey}
+                            onChange={(e) => setDepTargetKey(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void handleAddDependency()}
+                          >
+                            Link
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {subtasks.length > 0 && (
+                      <div style={{ marginTop: 14 }}>
+                        <strong style={{ fontSize: 13 }}>
+                          Subtasks ({issue.rollup.completedSubtaskCount}/
+                          {issue.rollup.subtaskCount} done • {issue.rollup.completionPercent}% •{' '}
+                          {issue.rollup.rolledUpPoints} pts)
+                        </strong>
+                        <div style={{ marginTop: 6 }}>
+                          {subtasks.map((st) => (
+                            <div key={st.id} className="timeline-item">
+                              <code>{st.issueKey}</code> {st.title} — <strong>{st.status}</strong> (
+                              {st.storyPoints ?? 0} pts)
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ marginTop: 16 }}>
                       <strong style={{ fontSize: 13 }}>Comments ({comments.length})</strong>
                       <div style={{ marginTop: 8 }}>
                         {comments.length === 0 && (
-                          <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>No comments yet.</p>
+                          <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            No comments yet.
+                          </p>
                         )}
                         {comments.map((c) => (
                           <div key={c.id} className="comment-box">
-                            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                            <div
+                              style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}
+                            >
                               <strong>{c.authorName}</strong> • {c.createdAt}
                             </div>
                             <div>{c.body}</div>
@@ -238,23 +367,18 @@ export function IssueModal({
                       )}
                     </div>
 
-                    <div style={{ marginTop: 18 }}>
-                      <strong style={{ fontSize: 13 }}>Activity Log</strong>
+                    <div style={{ marginTop: 16 }}>
+                      <strong style={{ fontSize: 13 }}>Activity Diff History</strong>
                       <div style={{ marginTop: 6 }}>
                         {activity.map((entry) => (
                           <div key={entry.id} className="timeline-item">
-                            <strong>{entry.actorName}</strong> changed{' '}
+                            <strong>{entry.actorName}</strong> updated{' '}
                             <code>{entry.fieldName}</code>{' '}
-                            {entry.oldValue !== null ? (
-                              <>
-                                from <code>{entry.oldValue}</code> to{' '}
-                                <code>{entry.newValue ?? 'none'}</code>
-                              </>
-                            ) : (
-                              <>
-                                to <code>{entry.newValue ?? 'none'}</code>
-                              </>
+                            {entry.oldValue !== null && (
+                              <span className="diff-old">{entry.oldValue}</span>
                             )}
+                            {entry.oldValue !== null && ' → '}
+                            <span className="diff-new">{entry.newValue ?? 'none'}</span>
                             <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
                               ({entry.createdAt})
                             </span>
@@ -278,6 +402,24 @@ export function IssueModal({
                     <option value="task">Task</option>
                     <option value="bug">Bug</option>
                     <option value="feature">Feature</option>
+                    <option value="epic">Epic</option>
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label">Parent Epic</label>
+                  <select
+                    className="select"
+                    value={parentIssueId}
+                    onChange={(e) => setParentIssueId(e.target.value)}
+                    disabled={!canEdit}
+                  >
+                    <option value="">None</option>
+                    {candidateParents.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.issueKey} — {p.title}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -364,7 +506,9 @@ export function IssueModal({
                   <label className="form-label">Labels</label>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     {labels.length === 0 && (
-                      <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>No labels yet</span>
+                      <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        No labels yet
+                      </span>
                     )}
                     {labels.map((label) => {
                       const active = selectedLabelIds.includes(label.id);
