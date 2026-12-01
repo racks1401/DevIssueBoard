@@ -1,8 +1,9 @@
 import type { DbClient } from '../db/connection.js';
 import { withTransaction } from '../db/connection.js';
 import { HttpError } from '../middleware/auth.js';
+import { validateStatusChange, type DependencyRef } from './workflowService.js';
 
-export type IssueType = 'bug' | 'feature' | 'task';
+export type IssueType = 'bug' | 'feature' | 'task' | 'epic';
 export type IssueStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done';
 export type IssuePriority = 'low' | 'medium' | 'high' | 'urgent';
 
@@ -11,6 +12,13 @@ export interface LabelRecord {
   projectId: number;
   name: string;
   color: string;
+}
+
+export interface EpicRollup {
+  subtaskCount: number;
+  completedSubtaskCount: number;
+  completionPercent: number;
+  rolledUpPoints: number;
 }
 
 export interface IssueRecord {
@@ -29,10 +37,15 @@ export interface IssueRecord {
   assigneeName: string | null;
   reporterId: number;
   reporterName: string;
+  parentIssueId: number | null;
+  parentIssueKey: string | null;
   positionOrder: number;
   createdAt: string;
   updatedAt: string;
   labels: LabelRecord[];
+  blocks: DependencyRef[];
+  blockedBy: DependencyRef[];
+  rollup: EpicRollup;
 }
 
 export interface CommentRecord {
@@ -65,6 +78,7 @@ export interface CreateIssueInput {
   storyPoints?: number | null;
   sprintId?: number | null;
   assigneeId?: number | null;
+  parentIssueId?: number | null;
   labelIds?: number[];
 }
 
@@ -77,6 +91,7 @@ export interface UpdateIssueInput {
   storyPoints?: number | null;
   sprintId?: number | null;
   assigneeId?: number | null;
+  parentIssueId?: number | null;
   positionOrder?: number;
   labelIds?: number[];
 }
@@ -107,6 +122,8 @@ interface RawIssueRow {
   assignee_name: string | null;
   reporter_id: number;
   reporter_name: string;
+  parent_issue_id: number | null;
+  parent_issue_key: string | null;
   position_order: number;
   created_at: string;
   updated_at: string;
@@ -142,6 +159,42 @@ function assertProjectLabels(db: DbClient, projectId: number, labelIds: number[]
   }
 }
 
+function assertValidParentIssue(
+  db: DbClient,
+  projectId: number,
+  childIssueId: number | null,
+  parentIssueId: number
+): void {
+  const parentRow = db
+    .prepare('SELECT id, parent_issue_id FROM issues WHERE id = ? AND project_id = ?')
+    .get(parentIssueId, projectId) as { id: number; parent_issue_id: number | null } | undefined;
+
+  if (!parentRow) {
+    throw new HttpError(400, 'Parent issue does not belong to this project', { parentIssueId });
+  }
+
+  if (childIssueId !== null && parentIssueId === childIssueId) {
+    throw new HttpError(409, 'An issue cannot be its own parent', { reason: 'PARENT_CYCLE' });
+  }
+
+  // Walk upward from parentIssueId to detect circular parent chains
+  if (childIssueId !== null) {
+    const visited = new Set<number>([childIssueId]);
+    let cursor: number | null = parentIssueId;
+    const parentStmt = db.prepare('SELECT parent_issue_id AS parentId FROM issues WHERE id = ?');
+    while (cursor !== null) {
+      if (visited.has(cursor)) {
+        throw new HttpError(409, 'Parent assignment would create a circular hierarchy', {
+          reason: 'PARENT_CYCLE'
+        });
+      }
+      visited.add(cursor);
+      const next = parentStmt.get(cursor) as { parentId: number | null } | undefined;
+      cursor = next?.parentId ?? null;
+    }
+  }
+}
+
 function fetchLabelsForIssues(db: DbClient, issueIds: number[]): Map<number, LabelRecord[]> {
   const map = new Map<number, LabelRecord[]>();
   if (issueIds.length === 0) return map;
@@ -170,7 +223,100 @@ function fetchLabelsForIssues(db: DbClient, issueIds: number[]): Map<number, Lab
   return map;
 }
 
-function mapRawIssue(row: RawIssueRow, labels: LabelRecord[]): IssueRecord {
+function fetchDependenciesForIssues(
+  db: DbClient,
+  issueIds: number[]
+): { blocksMap: Map<number, DependencyRef[]>; blockedByMap: Map<number, DependencyRef[]> } {
+  const blocksMap = new Map<number, DependencyRef[]>();
+  const blockedByMap = new Map<number, DependencyRef[]>();
+  if (issueIds.length === 0) return { blocksMap, blockedByMap };
+
+  const placeholders = issueIds.map(() => '?').join(', ');
+
+  const blockingRows = db
+    .prepare(
+      `SELECT d.blocker_issue_id AS sourceId, i.id, i.issue_key AS issueKey, i.title, i.status
+       FROM issue_dependencies d
+       JOIN issues i ON i.id = d.blocked_issue_id
+       WHERE d.blocker_issue_id IN (${placeholders})
+       ORDER BY i.id ASC`
+    )
+    .all(...issueIds) as unknown as Array<DependencyRef & { sourceId: number }>;
+
+  for (const row of blockingRows) {
+    const list = blocksMap.get(row.sourceId) ?? [];
+    list.push({ id: row.id, issueKey: row.issueKey, title: row.title, status: row.status });
+    blocksMap.set(row.sourceId, list);
+  }
+
+  const blockedByRows = db
+    .prepare(
+      `SELECT d.blocked_issue_id AS sourceId, i.id, i.issue_key AS issueKey, i.title, i.status
+       FROM issue_dependencies d
+       JOIN issues i ON i.id = d.blocker_issue_id
+       WHERE d.blocked_issue_id IN (${placeholders})
+       ORDER BY i.id ASC`
+    )
+    .all(...issueIds) as unknown as Array<DependencyRef & { sourceId: number }>;
+
+  for (const row of blockedByRows) {
+    const list = blockedByMap.get(row.sourceId) ?? [];
+    list.push({ id: row.id, issueKey: row.issueKey, title: row.title, status: row.status });
+    blockedByMap.set(row.sourceId, list);
+  }
+
+  return { blocksMap, blockedByMap };
+}
+
+function fetchRollupsForIssues(db: DbClient, issueIds: number[]): Map<number, EpicRollup> {
+  const map = new Map<number, EpicRollup>();
+  if (issueIds.length === 0) return map;
+
+  const placeholders = issueIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT parent_issue_id AS parentId,
+              COUNT(*) AS subtaskCount,
+              SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS completedSubtaskCount,
+              COALESCE(SUM(COALESCE(story_points, 0)), 0) AS rolledUpPoints
+       FROM issues
+       WHERE parent_issue_id IN (${placeholders})
+       GROUP BY parent_issue_id`
+    )
+    .all(...issueIds) as unknown as Array<{
+    parentId: number;
+    subtaskCount: number;
+    completedSubtaskCount: number;
+    rolledUpPoints: number;
+  }>;
+
+  for (const row of rows) {
+    const completed = row.completedSubtaskCount ?? 0;
+    map.set(row.parentId, {
+      subtaskCount: row.subtaskCount,
+      completedSubtaskCount: completed,
+      completionPercent:
+        row.subtaskCount > 0 ? Math.round((completed / row.subtaskCount) * 100) : 0,
+      rolledUpPoints: row.rolledUpPoints ?? 0
+    });
+  }
+  return map;
+}
+
+const EMPTY_ROLLUP: EpicRollup = {
+  subtaskCount: 0,
+  completedSubtaskCount: 0,
+  completionPercent: 0,
+  rolledUpPoints: 0
+};
+
+function mapRawIssue(
+  row: RawIssueRow,
+  labels: LabelRecord[],
+  blocks: DependencyRef[],
+  blockedBy: DependencyRef[],
+  rollup: EpicRollup
+): IssueRecord {
   return {
     id: row.id,
     projectId: row.project_id,
@@ -187,21 +333,44 @@ function mapRawIssue(row: RawIssueRow, labels: LabelRecord[]): IssueRecord {
     assigneeName: row.assignee_name,
     reporterId: row.reporter_id,
     reporterName: row.reporter_name,
+    parentIssueId: row.parent_issue_id,
+    parentIssueKey: row.parent_issue_key,
     positionOrder: row.position_order,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    labels
+    labels,
+    blocks,
+    blockedBy,
+    rollup
   };
+}
+
+export function hydrateIssueRows(db: DbClient, rows: RawIssueRow[]): IssueRecord[] {
+  const issueIds = rows.map((r) => r.id);
+  const labelsMap = fetchLabelsForIssues(db, issueIds);
+  const { blocksMap, blockedByMap } = fetchDependenciesForIssues(db, issueIds);
+  const rollupMap = fetchRollupsForIssues(db, issueIds);
+  return rows.map((row) =>
+    mapRawIssue(
+      row,
+      labelsMap.get(row.id) ?? [],
+      blocksMap.get(row.id) ?? [],
+      blockedByMap.get(row.id) ?? [],
+      rollupMap.get(row.id) ?? EMPTY_ROLLUP
+    )
+  );
 }
 
 export function getHydratedIssueById(db: DbClient, issueId: number): IssueRecord {
   const row = db
     .prepare(
-      `SELECT i.*, s.name AS sprint_name, a.name AS assignee_name, r.name AS reporter_name
+      `SELECT i.*, s.name AS sprint_name, a.name AS assignee_name,
+              r.name AS reporter_name, p.issue_key AS parent_issue_key
        FROM issues i
        LEFT JOIN sprints s ON s.id = i.sprint_id
        LEFT JOIN users a ON a.id = i.assignee_id
        JOIN users r ON r.id = i.reporter_id
+       LEFT JOIN issues p ON p.id = i.parent_issue_id
        WHERE i.id = ?`
     )
     .get(issueId) as RawIssueRow | undefined;
@@ -209,8 +378,7 @@ export function getHydratedIssueById(db: DbClient, issueId: number): IssueRecord
   if (!row) {
     throw new HttpError(404, 'Issue not found');
   }
-  const labelsMap = fetchLabelsForIssues(db, [row.id]);
-  return mapRawIssue(row, labelsMap.get(row.id) ?? []);
+  return hydrateIssueRows(db, [row])[0];
 }
 
 export function createIssue(
@@ -226,8 +394,22 @@ export function createIssue(
     if (input.sprintId !== undefined && input.sprintId !== null) {
       assertProjectSprint(db, projectId, input.sprintId);
     }
+    if (input.parentIssueId !== undefined && input.parentIssueId !== null) {
+      assertValidParentIssue(db, projectId, null, input.parentIssueId);
+    }
     const labelIds = input.labelIds ? [...new Set(input.labelIds)] : [];
     assertProjectLabels(db, projectId, labelIds);
+
+    const targetStatus: IssueStatus = input.status ?? 'backlog';
+    const targetSprintId = input.sprintId ?? null;
+
+    validateStatusChange(db, {
+      projectId,
+      issueId: null,
+      fromStatus: null,
+      toStatus: targetStatus,
+      sprintId: targetSprintId
+    });
 
     const project = db
       .prepare('SELECT id, project_key, next_issue_seq FROM projects WHERE id = ?')
@@ -241,7 +423,6 @@ export function createIssue(
     const issueKey = `${project.project_key}-${seq}`;
     db.prepare('UPDATE projects SET next_issue_seq = next_issue_seq + 1 WHERE id = ?').run(projectId);
 
-    const targetStatus: IssueStatus = input.status ?? 'backlog';
     const maxOrderRow = db
       .prepare('SELECT COALESCE(MAX(position_order), -1) AS maxOrder FROM issues WHERE project_id = ? AND status = ?')
       .get(projectId, targetStatus) as { maxOrder: number };
@@ -250,8 +431,8 @@ export function createIssue(
       .prepare(
         `INSERT INTO issues (
           project_id, issue_key, title, description, issue_type, status, priority,
-          story_points, sprint_id, assignee_id, reporter_id, position_order
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          story_points, sprint_id, assignee_id, reporter_id, parent_issue_id, position_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         projectId,
@@ -262,9 +443,10 @@ export function createIssue(
         targetStatus,
         input.priority ?? 'medium',
         input.storyPoints ?? null,
-        input.sprintId ?? null,
+        targetSprintId,
         input.assigneeId ?? null,
         reporterId,
+        input.parentIssueId ?? null,
         maxOrderRow.maxOrder + 1
       );
 
@@ -330,21 +512,19 @@ export function listIssues(db: DbClient, projectId: number, filters: IssueFilter
   }
 
   const sql = `
-    SELECT i.*, s.name AS sprint_name, a.name AS assignee_name, r.name AS reporter_name
+    SELECT i.*, s.name AS sprint_name, a.name AS assignee_name,
+           r.name AS reporter_name, p.issue_key AS parent_issue_key
     FROM issues i
     LEFT JOIN sprints s ON s.id = i.sprint_id
     LEFT JOIN users a ON a.id = i.assignee_id
     JOIN users r ON r.id = i.reporter_id
+    LEFT JOIN issues p ON p.id = i.parent_issue_id
     WHERE ${conditions.join(' AND ')}
     ORDER BY i.position_order ASC, i.id ASC
   `;
 
   const rows = db.prepare(sql).all(...params) as unknown as RawIssueRow[];
-  const labelsMap = fetchLabelsForIssues(
-    db,
-    rows.map((r) => r.id)
-  );
-  return rows.map((row) => mapRawIssue(row, labelsMap.get(row.id) ?? []));
+  return hydrateIssueRows(db, rows);
 }
 
 export function getIssueDetailByKey(
@@ -355,6 +535,7 @@ export function getIssueDetailByKey(
   issue: IssueRecord;
   comments: CommentRecord[];
   activity: ActivityLogRecord[];
+  subtasks: IssueRecord[];
 } {
   const row = db
     .prepare('SELECT id FROM issues WHERE project_id = ? AND issue_key = ?')
@@ -388,12 +569,147 @@ export function getIssueDetailByKey(
     )
     .all(row.id) as unknown as ActivityLogRecord[];
 
-  return { issue, comments, activity };
+  const subtaskRows = db
+    .prepare(
+      `SELECT i.*, s.name AS sprint_name, a.name AS assignee_name,
+              r.name AS reporter_name, p.issue_key AS parent_issue_key
+       FROM issues i
+       LEFT JOIN sprints s ON s.id = i.sprint_id
+       LEFT JOIN users a ON a.id = i.assignee_id
+       JOIN users r ON r.id = i.reporter_id
+       LEFT JOIN issues p ON p.id = i.parent_issue_id
+       WHERE i.parent_issue_id = ?
+       ORDER BY i.id ASC`
+    )
+    .all(row.id) as unknown as RawIssueRow[];
+
+  return {
+    issue,
+    comments,
+    activity,
+    subtasks: hydrateIssueRows(db, subtaskRows)
+  };
 }
 
 function toAuditValue(val: string | number | null | undefined): string | null {
   if (val === null || val === undefined) return null;
   return String(val);
+}
+
+export function updateIssueInTransaction(
+  db: DbClient,
+  projectId: number,
+  issueKey: string,
+  actorId: number,
+  patch: UpdateIssueInput
+): IssueRecord {
+  const existing = db
+    .prepare('SELECT * FROM issues WHERE project_id = ? AND issue_key = ?')
+    .get(projectId, issueKey.toUpperCase()) as RawIssueRow | undefined;
+
+  if (!existing) {
+    throw new HttpError(404, `Issue ${issueKey} not found`);
+  }
+
+  if (patch.assigneeId !== undefined && patch.assigneeId !== null) {
+    assertProjectMember(db, projectId, patch.assigneeId);
+  }
+  if (patch.sprintId !== undefined && patch.sprintId !== null) {
+    assertProjectSprint(db, projectId, patch.sprintId);
+  }
+  if (patch.parentIssueId !== undefined && patch.parentIssueId !== null) {
+    assertValidParentIssue(db, projectId, existing.id, patch.parentIssueId);
+  }
+  if (patch.labelIds !== undefined) {
+    assertProjectLabels(db, projectId, patch.labelIds);
+  }
+
+  const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title;
+  const nextDescription = patch.description !== undefined ? patch.description : existing.description;
+  const nextIssueType = patch.issueType !== undefined ? patch.issueType : existing.issue_type;
+  const nextStatus = patch.status !== undefined ? patch.status : existing.status;
+  const nextPriority = patch.priority !== undefined ? patch.priority : existing.priority;
+  const nextStoryPoints = patch.storyPoints !== undefined ? patch.storyPoints : existing.story_points;
+  const nextSprintId = patch.sprintId !== undefined ? patch.sprintId : existing.sprint_id;
+  const nextAssigneeId = patch.assigneeId !== undefined ? patch.assigneeId : existing.assignee_id;
+  const nextParentIssueId =
+    patch.parentIssueId !== undefined ? patch.parentIssueId : existing.parent_issue_id;
+  const nextPositionOrder =
+    patch.positionOrder !== undefined ? patch.positionOrder : existing.position_order;
+
+  // Enforce centralized transition rules, blocker rules, and column WIP caps
+  validateStatusChange(db, {
+    projectId,
+    issueId: existing.id,
+    fromStatus: existing.status,
+    toStatus: nextStatus,
+    sprintId: nextSprintId
+  });
+
+  // Also check WIP cap if moving an issue into a different sprint without changing status
+  if (nextStatus === existing.status && nextSprintId !== existing.sprint_id) {
+    validateStatusChange(db, {
+      projectId,
+      issueId: existing.id,
+      fromStatus: null,
+      toStatus: nextStatus,
+      sprintId: nextSprintId
+    });
+  }
+
+  db.prepare(
+    `UPDATE issues
+     SET title = ?, description = ?, issue_type = ?, status = ?, priority = ?,
+         story_points = ?, sprint_id = ?, assignee_id = ?, parent_issue_id = ?, position_order = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    nextTitle,
+    nextDescription,
+    nextIssueType,
+    nextStatus,
+    nextPriority,
+    nextStoryPoints,
+    nextSprintId,
+    nextAssigneeId,
+    nextParentIssueId,
+    nextPositionOrder,
+    existing.id
+  );
+
+  const logStmt = db.prepare(
+    'INSERT INTO activity_logs (issue_id, actor_id, field_name, old_value, new_value) VALUES (?, ?, ?, ?, ?)'
+  );
+
+  const trackedChanges: Array<[string, string | number | null, string | number | null]> = [
+    ['status', existing.status, nextStatus],
+    ['priority', existing.priority, nextPriority],
+    ['assignee_id', existing.assignee_id, nextAssigneeId],
+    ['sprint_id', existing.sprint_id, nextSprintId],
+    ['story_points', existing.story_points, nextStoryPoints],
+    ['issue_type', existing.issue_type, nextIssueType],
+    ['parent_issue_id', existing.parent_issue_id, nextParentIssueId],
+    ['title', existing.title, nextTitle]
+  ];
+
+  for (const [field, oldVal, newVal] of trackedChanges) {
+    const oldStr = toAuditValue(oldVal);
+    const newStr = toAuditValue(newVal);
+    if (oldStr !== newStr) {
+      logStmt.run(existing.id, actorId, field, oldStr, newStr);
+    }
+  }
+
+  if (patch.labelIds !== undefined) {
+    const uniqueLabelIds = [...new Set(patch.labelIds)];
+    db.prepare('DELETE FROM issue_labels WHERE issue_id = ?').run(existing.id);
+    const insertLabelStmt = db.prepare('INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)');
+    for (const labelId of uniqueLabelIds) {
+      insertLabelStmt.run(existing.id, labelId);
+    }
+  }
+
+  return getHydratedIssueById(db, existing.id);
 }
 
 export function updateIssueByKey(
@@ -403,88 +719,9 @@ export function updateIssueByKey(
   actorId: number,
   patch: UpdateIssueInput
 ): IssueRecord {
-  return withTransaction(db, () => {
-    const existing = db
-      .prepare('SELECT * FROM issues WHERE project_id = ? AND issue_key = ?')
-      .get(projectId, issueKey.toUpperCase()) as RawIssueRow | undefined;
-
-    if (!existing) {
-      throw new HttpError(404, `Issue ${issueKey} not found`);
-    }
-
-    if (patch.assigneeId !== undefined && patch.assigneeId !== null) {
-      assertProjectMember(db, projectId, patch.assigneeId);
-    }
-    if (patch.sprintId !== undefined && patch.sprintId !== null) {
-      assertProjectSprint(db, projectId, patch.sprintId);
-    }
-    if (patch.labelIds !== undefined) {
-      assertProjectLabels(db, projectId, patch.labelIds);
-    }
-
-    const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title;
-    const nextDescription = patch.description !== undefined ? patch.description : existing.description;
-    const nextIssueType = patch.issueType !== undefined ? patch.issueType : existing.issue_type;
-    const nextStatus = patch.status !== undefined ? patch.status : existing.status;
-    const nextPriority = patch.priority !== undefined ? patch.priority : existing.priority;
-    const nextStoryPoints = patch.storyPoints !== undefined ? patch.storyPoints : existing.story_points;
-    const nextSprintId = patch.sprintId !== undefined ? patch.sprintId : existing.sprint_id;
-    const nextAssigneeId = patch.assigneeId !== undefined ? patch.assigneeId : existing.assignee_id;
-    const nextPositionOrder =
-      patch.positionOrder !== undefined ? patch.positionOrder : existing.position_order;
-
-    db.prepare(
-      `UPDATE issues
-       SET title = ?, description = ?, issue_type = ?, status = ?, priority = ?,
-           story_points = ?, sprint_id = ?, assignee_id = ?, position_order = ?,
-           updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      nextTitle,
-      nextDescription,
-      nextIssueType,
-      nextStatus,
-      nextPriority,
-      nextStoryPoints,
-      nextSprintId,
-      nextAssigneeId,
-      nextPositionOrder,
-      existing.id
-    );
-
-    const logStmt = db.prepare(
-      'INSERT INTO activity_logs (issue_id, actor_id, field_name, old_value, new_value) VALUES (?, ?, ?, ?, ?)'
-    );
-
-    const trackedChanges: Array<[string, string | number | null, string | number | null]> = [
-      ['status', existing.status, nextStatus],
-      ['priority', existing.priority, nextPriority],
-      ['assignee_id', existing.assignee_id, nextAssigneeId],
-      ['sprint_id', existing.sprint_id, nextSprintId],
-      ['story_points', existing.story_points, nextStoryPoints],
-      ['issue_type', existing.issue_type, nextIssueType],
-      ['title', existing.title, nextTitle]
-    ];
-
-    for (const [field, oldVal, newVal] of trackedChanges) {
-      const oldStr = toAuditValue(oldVal);
-      const newStr = toAuditValue(newVal);
-      if (oldStr !== newStr) {
-        logStmt.run(existing.id, actorId, field, oldStr, newStr);
-      }
-    }
-
-    if (patch.labelIds !== undefined) {
-      const uniqueLabelIds = [...new Set(patch.labelIds)];
-      db.prepare('DELETE FROM issue_labels WHERE issue_id = ?').run(existing.id);
-      const insertLabelStmt = db.prepare('INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)');
-      for (const labelId of uniqueLabelIds) {
-        insertLabelStmt.run(existing.id, labelId);
-      }
-    }
-
-    return getHydratedIssueById(db, existing.id);
-  });
+  return withTransaction(db, () =>
+    updateIssueInTransaction(db, projectId, issueKey, actorId, patch)
+  );
 }
 
 export function deleteIssueByKey(db: DbClient, projectId: number, issueKey: string): void {

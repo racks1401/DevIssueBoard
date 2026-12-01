@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const issueTypeSchema = z.enum(['bug', 'feature', 'task']);
+export const issueTypeSchema = z.enum(['bug', 'feature', 'task', 'epic']);
 export const issueStatusSchema = z.enum(['backlog', 'todo', 'in_progress', 'in_review', 'done']);
 export const issuePrioritySchema = z.enum(['low', 'medium', 'high', 'urgent']);
 export const projectRoleSchema = z.enum(['admin', 'member', 'viewer']);
@@ -74,6 +74,7 @@ export const createIssueSchema = z.object({
   storyPoints: z.number().int().min(0).max(100).nullable().optional().default(null),
   sprintId: z.number().int().positive().nullable().optional().default(null),
   assigneeId: z.number().int().positive().nullable().optional().default(null),
+  parentIssueId: z.number().int().positive().nullable().optional().default(null),
   labelIds: z.array(z.number().int().positive()).optional().default([])
 });
 
@@ -86,8 +87,33 @@ export const updateIssueSchema = z.object({
   storyPoints: z.number().int().min(0).max(100).nullable().optional(),
   sprintId: z.number().int().positive().nullable().optional(),
   assigneeId: z.number().int().positive().nullable().optional(),
+  parentIssueId: z.number().int().positive().nullable().optional(),
   positionOrder: z.number().int().min(0).optional(),
   labelIds: z.array(z.number().int().positive()).optional()
+});
+
+export const dependencySchema = z.object({
+  targetIssueKey: z.string().trim().min(2).max(30),
+  relation: z.enum(['blocks', 'blocked_by']).optional().default('blocks')
+});
+
+export const workflowConfigSchema = z.object({
+  transitions: z
+    .array(
+      z.object({
+        fromStatus: issueStatusSchema,
+        toStatus: issueStatusSchema
+      })
+    )
+    .optional(),
+  wipLimits: z
+    .array(
+      z.object({
+        status: issueStatusSchema,
+        maxItems: z.number().int().min(1).max(200)
+      })
+    )
+    .optional()
 });
 
 export const issueQuerySchema = z.object({

@@ -9,8 +9,13 @@ import {
 import {
   addMemberSchema,
   createLabelSchema,
-  createProjectSchema
+  createProjectSchema,
+  workflowConfigSchema
 } from '../validators/schemas.js';
+import {
+  getProjectWorkflowConfig,
+  updateProjectWorkflowConfig
+} from '../services/workflowService.js';
 
 export function createProjectsRouter(db: DbClient): Router {
   const router = Router();
@@ -220,6 +225,29 @@ export function createProjectsRouter(db: DbClient): Router {
           .prepare('SELECT id, project_id AS projectId, name, color FROM labels WHERE id = ?')
           .get(Number(result.lastInsertRowid));
         res.status(201).json({ label });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get('/:projectId/workflow', requireProjectMember(db), (req, res, next) => {
+    try {
+      const config = getProjectWorkflowConfig(db, req.membership!.projectId);
+      res.json(config);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.put(
+    '/:projectId/workflow',
+    requireProjectMember(db, ['admin']),
+    (req, res, next) => {
+      try {
+        const input = workflowConfigSchema.parse(req.body);
+        const config = updateProjectWorkflowConfig(db, req.membership!.projectId, input);
+        res.json(config);
       } catch (err) {
         next(err);
       }

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { DbClient } from '../db/connection.js';
-import { requireAuth, requireProjectMember } from '../middleware/auth.js';
+import { HttpError, requireAuth, requireProjectMember } from '../middleware/auth.js';
 import {
   addIssueComment,
   createIssue,
@@ -10,8 +10,13 @@ import {
   updateIssueByKey
 } from '../services/issueService.js';
 import {
+  addIssueDependency,
+  removeIssueDependency
+} from '../services/workflowService.js';
+import {
   createCommentSchema,
   createIssueSchema,
+  dependencySchema,
   issueQuerySchema,
   updateIssueSchema
 } from '../validators/schemas.js';
@@ -92,6 +97,79 @@ export function createIssuesRouter(db: DbClient): Router {
           input.body
         );
         res.status(201).json({ comment });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/:issueKey/dependencies',
+    requireProjectMember(db, ['admin', 'member']),
+    (req, res, next) => {
+      try {
+        const input = dependencySchema.parse(req.body);
+        const link = addIssueDependency(
+          db,
+          req.membership!.projectId,
+          String(req.params.issueKey),
+          input.targetIssueKey,
+          input.relation,
+          req.user!.id
+        );
+        res.status(201).json({ dependency: link });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.delete(
+    '/:issueKey/dependencies',
+    requireProjectMember(db, ['admin', 'member']),
+    (req, res, next) => {
+      try {
+        const raw =
+          req.body && Object.keys(req.body).length > 0
+            ? req.body
+            : {
+                targetIssueKey: req.query.targetIssueKey,
+                relation: req.query.relation
+              };
+        const input = dependencySchema.parse(raw);
+        removeIssueDependency(
+          db,
+          req.membership!.projectId,
+          String(req.params.issueKey),
+          input.targetIssueKey,
+          input.relation,
+          req.user!.id
+        );
+        res.json({ deleted: true });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.delete(
+    '/:issueKey/dependencies/:targetIssueKey',
+    requireProjectMember(db, ['admin', 'member']),
+    (req, res, next) => {
+      try {
+        const relation = req.query.relation === 'blocked_by' ? 'blocked_by' : 'blocks';
+        if (!req.params.targetIssueKey) {
+          throw new HttpError(400, 'targetIssueKey is required');
+        }
+        removeIssueDependency(
+          db,
+          req.membership!.projectId,
+          String(req.params.issueKey),
+          String(req.params.targetIssueKey),
+          relation,
+          req.user!.id
+        );
+        res.json({ deleted: true });
       } catch (err) {
         next(err);
       }
