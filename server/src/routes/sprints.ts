@@ -1,14 +1,17 @@
 import { Router } from 'express';
 import type { DbClient } from '../db/connection.js';
 import { HttpError, requireAuth, requireProjectMember } from '../middleware/auth.js';
+import { getSprintBurndown } from '../services/analyticsService.js';
 import {
   assignIssueToSprint,
+  completeSprintAndRollover,
   createSprint,
   listSprints,
   updateSprint
 } from '../services/sprintService.js';
 import {
   assignSprintIssueSchema,
+  completeSprintSchema,
   createSprintSchema,
   updateSprintSchema
 } from '../validators/schemas.js';
@@ -74,6 +77,43 @@ export function createSprintsRouter(db: DbClient): Router {
       }
     }
   );
+
+  router.post(
+    '/:sprintId/complete',
+    requireProjectMember(db, ['admin', 'member']),
+    (req, res, next) => {
+      try {
+        const sprintId = Number(req.params.sprintId);
+        if (!Number.isInteger(sprintId) || sprintId <= 0) {
+          throw new HttpError(400, 'Invalid sprint id', { sprintId: req.params.sprintId });
+        }
+        const input = completeSprintSchema.parse(req.body);
+        const result = completeSprintAndRollover(
+          db,
+          req.membership!.projectId,
+          sprintId,
+          req.user!.id,
+          input
+        );
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get('/:sprintId/analytics', (req, res, next) => {
+    try {
+      const sprintId = Number(req.params.sprintId);
+      if (!Number.isInteger(sprintId) || sprintId <= 0) {
+        throw new HttpError(400, 'Invalid sprint id', { sprintId: req.params.sprintId });
+      }
+      const report = getSprintBurndown(db, req.membership!.projectId, sprintId);
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
 
   return router;
 }

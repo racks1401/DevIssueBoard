@@ -65,6 +65,19 @@ export const assignSprintIssueSchema = z.object({
   issueKey: z.string().trim().min(2).max(30)
 });
 
+export const completeSprintSchema = z
+  .object({
+    rolloverTarget: z.enum(['backlog', 'sprint']),
+    targetSprintId: z.number().int().positive().nullable().optional()
+  })
+  .refine(
+    (data) => data.rolloverTarget === 'backlog' || Boolean(data.targetSprintId),
+    {
+      message: 'targetSprintId is required when rolloverTarget is sprint',
+      path: ['targetSprintId']
+    }
+  );
+
 export const createIssueSchema = z.object({
   title: z.string().trim().min(2).max(200),
   description: z.string().max(5000).optional().default(''),

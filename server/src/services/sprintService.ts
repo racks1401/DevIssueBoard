@@ -175,6 +175,153 @@ export function updateSprint(
   });
 }
 
+export interface SprintSnapshotRecord {
+  id: number;
+  sprintId: number;
+  projectId: number;
+  completedIssues: number;
+  incompleteIssues: number;
+  completedPoints: number;
+  incompletePoints: number;
+  rolloverTarget: 'backlog' | 'sprint';
+  targetSprintId: number | null;
+  completedAt: string;
+}
+
+export interface CompleteSprintResult {
+  sprint: SprintRecord;
+  snapshot: SprintSnapshotRecord;
+  rolledOverIssueKeys: string[];
+}
+
+export function completeSprintAndRollover(
+  db: DbClient,
+  projectId: number,
+  sprintId: number,
+  actorId: number,
+  options: { rolloverTarget: 'backlog' | 'sprint'; targetSprintId?: number | null }
+): CompleteSprintResult {
+  return withTransaction(db, () => {
+    const sprint = db
+      .prepare('SELECT id, status FROM sprints WHERE id = ? AND project_id = ?')
+      .get(sprintId, projectId) as { id: number; status: SprintStatus } | undefined;
+
+    if (!sprint) {
+      throw new HttpError(404, 'Sprint not found');
+    }
+    if (sprint.status !== 'active') {
+      throw new HttpError(409, 'Only an active sprint can be completed', {
+        currentStatus: sprint.status
+      });
+    }
+
+    let destinationSprintId: number | null = null;
+    if (options.rolloverTarget === 'sprint') {
+      if (!options.targetSprintId) {
+        throw new HttpError(400, 'targetSprintId is required when rolloverTarget is sprint');
+      }
+      if (options.targetSprintId === sprintId) {
+        throw new HttpError(400, 'Cannot roll over issues into the sprint being completed');
+      }
+      const targetSprint = db
+        .prepare('SELECT id, status FROM sprints WHERE id = ? AND project_id = ?')
+        .get(options.targetSprintId, projectId) as
+        | { id: number; status: SprintStatus }
+        | undefined;
+      if (!targetSprint) {
+        throw new HttpError(404, 'Target rollover sprint not found in this project');
+      }
+      if (targetSprint.status !== 'planned') {
+        throw new HttpError(409, 'Target rollover sprint must be in planned status', {
+          targetStatus: targetSprint.status
+        });
+      }
+      destinationSprintId = targetSprint.id;
+    }
+
+    const sprintIssues = db
+      .prepare(
+        'SELECT id, issue_key AS issueKey, status, story_points AS storyPoints FROM issues WHERE project_id = ? AND sprint_id = ? ORDER BY id ASC'
+      )
+      .all(projectId, sprintId) as unknown as Array<{
+      id: number;
+      issueKey: string;
+      status: string;
+      storyPoints: number | null;
+    }>;
+
+    let completedIssues = 0;
+    let incompleteIssues = 0;
+    let completedPoints = 0;
+    let incompletePoints = 0;
+    const rolledOverIssueKeys: string[] = [];
+
+    const moveIssueStmt = db.prepare(
+      "UPDATE issues SET sprint_id = ?, updated_at = datetime('now') WHERE id = ?"
+    );
+    const logStmt = db.prepare(
+      'INSERT INTO activity_logs (issue_id, actor_id, field_name, old_value, new_value) VALUES (?, ?, ?, ?, ?)'
+    );
+
+    for (const issue of sprintIssues) {
+      const pts = issue.storyPoints ?? 0;
+      if (issue.status === 'done') {
+        completedIssues += 1;
+        completedPoints += pts;
+      } else {
+        incompleteIssues += 1;
+        incompletePoints += pts;
+        moveIssueStmt.run(destinationSprintId, issue.id);
+        logStmt.run(
+          issue.id,
+          actorId,
+          'sprint_id',
+          String(sprintId),
+          destinationSprintId !== null ? String(destinationSprintId) : null
+        );
+        rolledOverIssueKeys.push(issue.issueKey);
+      }
+    }
+
+    const snapResult = db
+      .prepare(
+        `INSERT INTO sprint_snapshots (
+          sprint_id, project_id, completed_issues, incomplete_issues,
+          completed_points, incomplete_points, rollover_target, target_sprint_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        sprintId,
+        projectId,
+        completedIssues,
+        incompleteIssues,
+        completedPoints,
+        incompletePoints,
+        options.rolloverTarget,
+        destinationSprintId
+      );
+
+    db.prepare("UPDATE sprints SET status = 'completed' WHERE id = ?").run(sprintId);
+
+    const snapshot = db
+      .prepare(
+        `SELECT id, sprint_id AS sprintId, project_id AS projectId,
+                completed_issues AS completedIssues, incomplete_issues AS incompleteIssues,
+                completed_points AS completedPoints, incomplete_points AS incompletePoints,
+                rollover_target AS rolloverTarget, target_sprint_id AS targetSprintId,
+                completed_at AS completedAt
+         FROM sprint_snapshots WHERE id = ?`
+      )
+      .get(Number(snapResult.lastInsertRowid)) as unknown as SprintSnapshotRecord;
+
+    return {
+      sprint: getSprintById(db, projectId, sprintId),
+      snapshot,
+      rolledOverIssueKeys
+    };
+  });
+}
+
 export function assignIssueToSprint(
   db: DbClient,
   projectId: number,

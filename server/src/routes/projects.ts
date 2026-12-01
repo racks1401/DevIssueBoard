@@ -16,6 +16,7 @@ import {
   getProjectWorkflowConfig,
   updateProjectWorkflowConfig
 } from '../services/workflowService.js';
+import { getProjectVelocityAnalytics } from '../services/analyticsService.js';
 
 export function createProjectsRouter(db: DbClient): Router {
   const router = Router();
@@ -253,6 +254,15 @@ export function createProjectsRouter(db: DbClient): Router {
       }
     }
   );
+
+  router.get('/:projectId/analytics', requireProjectMember(db), (req, res, next) => {
+    try {
+      const report = getProjectVelocityAnalytics(db, req.membership!.projectId);
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
 
   return router;
 }
