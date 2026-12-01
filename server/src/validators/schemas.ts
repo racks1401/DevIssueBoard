@@ -140,7 +140,36 @@ export const issueQuerySchema = z.object({
     .union([z.literal('unassigned'), z.coerce.number().int().positive()])
     .optional(),
   labelId: z.coerce.number().int().positive().optional(),
-  q: z.string().trim().max(200).optional()
+  q: z.string().trim().max(200).optional(),
+  query: z.string().trim().max(400).optional()
+});
+
+export const bulkUpdateIssuesSchema = z.object({
+  issueKeys: z.array(z.string().trim().min(2).max(30)).min(1).max(100),
+  updates: z.object({
+    status: issueStatusSchema.optional(),
+    priority: issuePrioritySchema.optional(),
+    sprintId: z.number().int().positive().nullable().optional(),
+    assigneeId: z.number().int().positive().nullable().optional(),
+    addLabelIds: z.array(z.number().int().positive()).optional(),
+    removeLabelIds: z.array(z.number().int().positive()).optional()
+  })
+});
+
+export const importProjectSchema = z.object({
+  format: z.enum(['json', 'csv']),
+  payload: z.string().min(1),
+  dryRun: z.boolean().optional().default(false)
+});
+
+export const createSavedViewSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+  queryString: z.string().max(400).optional().default(''),
+  filters: z.record(z.unknown()).optional().default({})
+});
+
+export const updateMemberRoleSchema = z.object({
+  role: projectRoleSchema
 });
 
 export const createCommentSchema = z.object({

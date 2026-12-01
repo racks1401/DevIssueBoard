@@ -2,6 +2,7 @@ import type { DbClient } from '../db/connection.js';
 import { withTransaction } from '../db/connection.js';
 import { HttpError } from '../middleware/auth.js';
 import { validateStatusChange, type DependencyRef } from './workflowService.js';
+import { buildStructuredQuerySql } from './queryParser.js';
 
 export type IssueType = 'bug' | 'feature' | 'task' | 'epic';
 export type IssueStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done';
@@ -104,6 +105,8 @@ export interface IssueFilterParams {
   assigneeId?: number | 'unassigned';
   labelId?: number;
   q?: string;
+  query?: string;
+  currentUserId?: number;
 }
 
 interface RawIssueRow {
@@ -511,6 +514,12 @@ export function listIssues(db: DbClient, projectId: number, filters: IssueFilter
     params.push(like, like, like);
   }
 
+  if (filters.query && filters.query.trim()) {
+    const parsed = buildStructuredQuerySql(filters.query, filters.currentUserId ?? 0);
+    conditions.push(...parsed.conditions);
+    params.push(...parsed.params);
+  }
+
   const sql = `
     SELECT i.*, s.name AS sprint_name, a.name AS assignee_name,
            r.name AS reporter_name, p.issue_key AS parent_issue_key
@@ -722,6 +731,73 @@ export function updateIssueByKey(
   return withTransaction(db, () =>
     updateIssueInTransaction(db, projectId, issueKey, actorId, patch)
   );
+}
+
+export interface BulkIssueUpdates {
+  status?: IssueStatus;
+  priority?: IssuePriority;
+  sprintId?: number | null;
+  assigneeId?: number | null;
+  addLabelIds?: number[];
+  removeLabelIds?: number[];
+}
+
+export function bulkUpdateIssues(
+  db: DbClient,
+  projectId: number,
+  actorId: number,
+  issueKeys: string[],
+  updates: BulkIssueUpdates
+): IssueRecord[] {
+  const uniqueKeys = [...new Set(issueKeys.map((k) => k.trim().toUpperCase()).filter(Boolean))];
+  if (uniqueKeys.length === 0) {
+    throw new HttpError(400, 'At least one issueKey is required for bulk update');
+  }
+
+  return withTransaction(db, () => {
+    if (updates.addLabelIds && updates.addLabelIds.length > 0) {
+      assertProjectLabels(db, projectId, updates.addLabelIds);
+    }
+    if (updates.removeLabelIds && updates.removeLabelIds.length > 0) {
+      assertProjectLabels(db, projectId, updates.removeLabelIds);
+    }
+
+    const updatedIssues: IssueRecord[] = [];
+    for (const key of uniqueKeys) {
+      const existing = db
+        .prepare('SELECT id FROM issues WHERE project_id = ? AND issue_key = ?')
+        .get(projectId, key) as { id: number } | undefined;
+
+      if (!existing) {
+        throw new HttpError(404, `Issue ${key} not found in this project`);
+      }
+
+      let nextLabelIds: number[] | undefined;
+      if (
+        (updates.addLabelIds && updates.addLabelIds.length > 0) ||
+        (updates.removeLabelIds && updates.removeLabelIds.length > 0)
+      ) {
+        const currentRows = db
+          .prepare('SELECT label_id AS labelId FROM issue_labels WHERE issue_id = ?')
+          .all(existing.id) as Array<{ labelId: number }>;
+        const set = new Set(currentRows.map((r) => r.labelId));
+        for (const id of updates.addLabelIds ?? []) set.add(id);
+        for (const id of updates.removeLabelIds ?? []) set.delete(id);
+        nextLabelIds = [...set];
+      }
+
+      const patch: UpdateIssueInput = {};
+      if (updates.status !== undefined) patch.status = updates.status;
+      if (updates.priority !== undefined) patch.priority = updates.priority;
+      if (updates.sprintId !== undefined) patch.sprintId = updates.sprintId;
+      if (updates.assigneeId !== undefined) patch.assigneeId = updates.assigneeId;
+      if (nextLabelIds !== undefined) patch.labelIds = nextLabelIds;
+
+      updatedIssues.push(updateIssueInTransaction(db, projectId, key, actorId, patch));
+    }
+
+    return updatedIssues;
+  });
 }
 
 export function deleteIssueByKey(db: DbClient, projectId: number, issueKey: string): void {

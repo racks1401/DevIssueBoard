@@ -3,6 +3,7 @@ import type { DbClient } from '../db/connection.js';
 import { HttpError, requireAuth, requireProjectMember } from '../middleware/auth.js';
 import {
   addIssueComment,
+  bulkUpdateIssues,
   createIssue,
   deleteIssueByKey,
   getIssueDetailByKey,
@@ -14,6 +15,7 @@ import {
   removeIssueDependency
 } from '../services/workflowService.js';
 import {
+  bulkUpdateIssuesSchema,
   createCommentSchema,
   createIssueSchema,
   dependencySchema,
@@ -28,7 +30,26 @@ export function createIssuesRouter(db: DbClient): Router {
   router.get('/', (req, res, next) => {
     try {
       const filters = issueQuerySchema.parse(req.query);
-      const issues = listIssues(db, req.membership!.projectId, filters);
+      const issues = listIssues(db, req.membership!.projectId, {
+        ...filters,
+        currentUserId: req.user!.id
+      });
+      res.json({ issues });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/bulk', requireProjectMember(db, ['admin', 'member']), (req, res, next) => {
+    try {
+      const input = bulkUpdateIssuesSchema.parse(req.body);
+      const issues = bulkUpdateIssues(
+        db,
+        req.membership!.projectId,
+        req.user!.id,
+        input.issueKeys,
+        input.updates
+      );
       res.json({ issues });
     } catch (err) {
       next(err);

@@ -10,6 +10,9 @@ import {
   addMemberSchema,
   createLabelSchema,
   createProjectSchema,
+  createSavedViewSchema,
+  importProjectSchema,
+  updateMemberRoleSchema,
   workflowConfigSchema
 } from '../validators/schemas.js';
 import {
@@ -17,6 +20,7 @@ import {
   updateProjectWorkflowConfig
 } from '../services/workflowService.js';
 import { getProjectVelocityAnalytics } from '../services/analyticsService.js';
+import { exportProjectData, importProjectData } from '../services/importExportService.js';
 
 export function createProjectsRouter(db: DbClient): Router {
   const router = Router();
@@ -259,6 +263,139 @@ export function createProjectsRouter(db: DbClient): Router {
     try {
       const report = getProjectVelocityAnalytics(db, req.membership!.projectId);
       res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch(
+    '/:projectId/members/:userId',
+    requireProjectMember(db, ['admin']),
+    (req, res, next) => {
+      try {
+        const targetUserId = Number(req.params.userId);
+        if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+          throw new HttpError(400, 'Invalid userId');
+        }
+        const { role } = updateMemberRoleSchema.parse(req.body);
+        const result = db
+          .prepare('UPDATE project_members SET role = ? WHERE project_id = ? AND user_id = ?')
+          .run(role, req.membership!.projectId, targetUserId);
+        if (result.changes === 0) {
+          throw new HttpError(404, 'Project member not found');
+        }
+        res.json({ userId: targetUserId, role });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get('/:projectId/export', requireProjectMember(db), (req, res, next) => {
+    try {
+      const format = req.query.format === 'csv' ? 'csv' : 'json';
+      const exported = exportProjectData(db, req.membership!.projectId, format);
+      res.setHeader('Content-Type', exported.contentType);
+      if (format === 'csv') {
+        res.send(exported.body);
+      } else {
+        res.json(exported.bundle);
+      }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/:projectId/import',
+    requireProjectMember(db, ['admin', 'member']),
+    (req, res, next) => {
+      try {
+        const input = importProjectSchema.parse(req.body);
+        const report = importProjectData(db, req.membership!.projectId, req.user!.id, input);
+        res.status(input.dryRun ? 200 : 201).json(report);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get('/:projectId/views', requireProjectMember(db), (req, res, next) => {
+    try {
+      const rows = db
+        .prepare(
+          `SELECT id, name, query_string AS queryString, filters_json AS filtersJson, created_at AS createdAt
+           FROM saved_filter_views
+           WHERE project_id = ? AND user_id = ?
+           ORDER BY name ASC`
+        )
+        .all(req.membership!.projectId, req.user!.id) as Array<{
+        id: number;
+        name: string;
+        queryString: string;
+        filtersJson: string;
+        createdAt: string;
+      }>;
+      const views = rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        queryString: r.queryString,
+        filters: JSON.parse(r.filtersJson) as Record<string, unknown>,
+        createdAt: r.createdAt
+      }));
+      res.json({ views });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/:projectId/views', requireProjectMember(db), (req, res, next) => {
+    try {
+      const input = createSavedViewSchema.parse(req.body);
+      const projectId = req.membership!.projectId;
+      const existing = db
+        .prepare('SELECT id FROM saved_filter_views WHERE project_id = ? AND user_id = ? AND name = ?')
+        .get(projectId, req.user!.id, input.name);
+      if (existing) {
+        throw new HttpError(409, 'A saved view with this name already exists');
+      }
+      const resInsert = db
+        .prepare(
+          'INSERT INTO saved_filter_views (project_id, user_id, name, query_string, filters_json) VALUES (?, ?, ?, ?, ?)'
+        )
+        .run(
+          projectId,
+          req.user!.id,
+          input.name,
+          input.queryString,
+          JSON.stringify(input.filters)
+        );
+      res.status(201).json({
+        view: {
+          id: Number(resInsert.lastInsertRowid),
+          name: input.name,
+          queryString: input.queryString,
+          filters: input.filters
+        }
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/:projectId/views/:viewId', requireProjectMember(db), (req, res, next) => {
+    try {
+      const viewId = Number(req.params.viewId);
+      if (!Number.isInteger(viewId) || viewId <= 0) {
+        throw new HttpError(400, 'Invalid viewId');
+      }
+      const result = db
+        .prepare('DELETE FROM saved_filter_views WHERE id = ? AND project_id = ? AND user_id = ?')
+        .run(viewId, req.membership!.projectId, req.user!.id);
+      if (result.changes === 0) {
+        throw new HttpError(404, 'Saved view not found');
+      }
+      res.json({ deleted: true });
     } catch (err) {
       next(err);
     }
